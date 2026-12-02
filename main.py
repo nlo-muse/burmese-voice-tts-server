@@ -67,6 +67,40 @@ GEMINI_BASE = "https://generativelanguage.googleapis.com"
 GEMINI_TTS_MODEL = os.environ.get("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts")
 GEMINI_DEFAULT_VOICE = "Kore"
 
+# Multi-key rotation: the owner may set GEMINI_API_KEYS (comma-separated)
+# with many keys; the server tries them in order and switches to the
+# next one when a key hits its quota (429) or billing (403) limit.
+# Keys are identified by INDEX only — a key value (or part of one) is
+# never logged, printed, or returned in any response.
+_GEMINI_KEY_COOLDOWN_429 = 300    # 5 minutes after a quota (429) hit
+_GEMINI_KEY_COOLDOWN_403 = 3600   # 1 hour after a billing (403) hit
+_gemini_key_cooldown_until: dict = {}  # key index -> unix timestamp
+
+
+def _gemini_server_keys() -> list:
+    """Server Gemini keys in try order: GEMINI_API_KEYS (comma-separated)
+    when set, otherwise the single legacy GEMINI_API_KEY."""
+    raw = os.environ.get("GEMINI_API_KEYS", "")
+    keys = [k.strip() for k in raw.split(",") if k.strip()]
+    if keys:
+        return keys
+    single = (GEMINI_API_KEY or "").strip()
+    return [single] if single else []
+
+
+def _gemini_key_available(idx: int, now: float) -> bool:
+    """True when key `idx` is not inside a quota/billing cooldown."""
+    return now >= _gemini_key_cooldown_until.get(idx, 0.0)
+
+
+def _gemini_keys_available_count() -> int:
+    """How many configured server keys are currently usable."""
+    now = time.time()
+    return sum(
+        1 for i in range(len(_gemini_server_keys()))
+        if _gemini_key_available(i, now)
+    )
+
 # --- Public edition (Supabase login + bring-your-own-key) ---
 # Every /api/pub/* route requires a valid Supabase access token
 # (Authorization: Bearer <jwt>, verified against the project JWKS below).
@@ -717,7 +751,8 @@ async def el_voices_delete(voice_id: str, request: Request):
     return {"deleted": True, "voice_id": voice_id}
 
 
-# --- Gemini TTS proxy (key stays server-side in GEMINI_API_KEY) ---
+# --- Gemini TTS proxy (keys stay server-side in GEMINI_API_KEY /
+# GEMINI_API_KEYS) ---
 
 class GeminiTTSRequest(BaseModel):
     text: str
@@ -1152,28 +1187,34 @@ def _clean_gemini_pcm(pcm: bytes, sample_rate: int) -> bytes:
 
 @app.get("/api/gemini/status")
 async def gemini_status(request: Request):
-    """Report whether Gemini TTS is configured, and which model is in use."""
+    """Report whether Gemini TTS is configured, which model is in use,
+    and how many server keys are configured / currently available
+    (not inside a quota/billing cooldown)."""
     _require_owner(request)
-    if not GEMINI_API_KEY:
-        return {"configured": False}
-    return {"configured": True, "model": GEMINI_TTS_MODEL}
+    keys = _gemini_server_keys()
+    if not keys:
+        return {"configured": False, "keys_configured": 0, "keys_available": 0}
+    return {
+        "configured": True,
+        "model": GEMINI_TTS_MODEL,
+        "keys_configured": len(keys),
+        "keys_available": _gemini_keys_available_count(),
+    }
 
 
 @app.post("/api/gemini/tts")
 async def gemini_tts(req: GeminiTTSRequest, request: Request):
-    """Generate speech via Gemini TTS using the server-side key."""
+    """Generate speech via Gemini TTS using the server-side key(s),
+    rotating to the next key when one hits its quota/billing limit."""
     _require_owner(request)
-    if not GEMINI_API_KEY:
-        raise HTTPException(
-            status_code=503,
-            detail="Gemini is not configured on the server (GEMINI_API_KEY missing)",
-        )
-    return await _gemini_tts_core(req, GEMINI_API_KEY)
+    return await _gemini_tts_server_rotating(req)
 
 
-async def _gemini_tts_core(req: GeminiTTSRequest, api_key: str):
-    """Gemini TTS using the given key (server key, or a visitor's own
-    key on the public route). The key is used for this call only.
+async def _gemini_tts_attempt(req: GeminiTTSRequest, api_key: str):
+    """ONE Gemini TTS attempt using the given key (server key, or a
+    visitor's own key on the public route). The key is used for this
+    call only. No rotation here — rotation lives in
+    _gemini_tts_server_rotating, used by the private route only.
 
     Gemini returns base64-encoded raw PCM (L16); it is wrapped in a WAV
     container before being returned as audio/wav.
@@ -1308,6 +1349,77 @@ async def _gemini_tts_core(req: GeminiTTSRequest, api_key: str):
     pcm = _clean_gemini_pcm(pcm, sample_rate)
 
     return Response(content=_pcm_to_wav(pcm, sample_rate), media_type="audio/wav")
+
+
+async def _gemini_tts_core(req: GeminiTTSRequest, api_key: str):
+    """Gemini TTS using the given key (server key, or a visitor's own
+    key on the public route). The key is used for this call only.
+    Single attempt — no rotation (rotation lives in
+    _gemini_tts_server_rotating, used by the private route only)."""
+    return await _gemini_tts_attempt(req, api_key)
+
+
+async def _gemini_tts_server_rotating(req: GeminiTTSRequest):
+    """Gemini TTS over the server's keys, in order.
+
+    A key that answers 429 (quota) is cooled down for 5 minutes and
+    the next key is tried; a key that answers 403 (billing / free
+    tier not available) is cooled down for 1 hour and the next key is
+    tried. Any other failure (400, 500, network) fails fast without
+    trying another key. When every key is exhausted or cooled down,
+    the error is 429 when every tried key was quota-exceeded, and
+    otherwise the last error seen — with a clear bilingual message
+    that all keys are exhausted.
+    """
+    keys = _gemini_server_keys()
+    if not keys:
+        raise HTTPException(
+            status_code=503,
+            detail="Gemini is not configured on the server "
+                   "(GEMINI_API_KEY / GEMINI_API_KEYS missing)",
+        )
+    tried = 0
+    saw_429 = False
+    saw_403 = False
+    last_error = None
+    for idx, key in enumerate(keys):
+        if not _gemini_key_available(idx, time.time()):
+            continue
+        tried += 1
+        try:
+            return await _gemini_tts_attempt(req, key)
+        except HTTPException as e:
+            last_error = e
+            if e.status_code == 429:
+                saw_429 = True
+                _gemini_key_cooldown_until[idx] = (
+                    time.time() + _GEMINI_KEY_COOLDOWN_429
+                )
+                continue
+            if e.status_code == 403:
+                saw_403 = True
+                _gemini_key_cooldown_until[idx] = (
+                    time.time() + _GEMINI_KEY_COOLDOWN_403
+                )
+                continue
+            raise
+    if tried == 0:
+        raise HTTPException(
+            status_code=429,
+            detail="All Gemini API keys are temporarily unavailable "
+                   "(quota/billing cooldown). Please try again later. "
+                   "(Gemini API key အားလုံး ယာယီ သုံးမရသေးပါ — "
+                   "ခဏနေ မှ ပြန် စမ်းပါ)",
+        )
+    if saw_429 and not saw_403:
+        raise HTTPException(
+            status_code=429,
+            detail="All Gemini API keys have reached their quota limit. "
+                   "Please try again later. "
+                   "(Gemini API key အားလုံး quota ပြည့်သွားပါပြီ — "
+                   "ခဏနေ မှ ပြန် စမ်းပါ)",
+        )
+    raise last_error
 
 
 # --- Gemini translate (text -> Burmese, key stays server-side) ---
